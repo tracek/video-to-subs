@@ -53,6 +53,17 @@ class EN2PLTranslator:
     def translate_lines(self, lines: List[str]) -> List[str]:
         raise NotImplementedError
 
+    def translate_with_context(
+        self,
+        current: str,
+        prev_english: List[str],
+        prev_polish: List[str],
+        mode: str,
+    ) -> str:
+        """Translate with optional context. Default ignores context."""
+        # Defer to translate_subtitle_text (defined below)
+        return _translate_subtitle_text_impl(current, self, mode)
+
 class NLLBTranslator(EN2PLTranslator):
     def __init__(self, model_id: str = "facebook/nllb-200-distilled-600M",
                  device: str = "auto", beam_size: int = 4, max_new_tokens: int = 256):
@@ -98,21 +109,42 @@ class NLLBTranslator(EN2PLTranslator):
 class GemmaMLXTranslator(EN2PLTranslator):
     """Gemma 3 via MLX for high-quality idiomatic EN→PL translation."""
 
-    SYSTEM_PROMPT = (
+    BASE_PROMPT = (
         "You are a professional subtitle translator. Translate the English text to Polish. "
         "Use natural, idiomatic Polish. Preserve formatting tags like <i>, </i>. "
         "Output ONLY the Polish translation, no explanations."
     )
 
-    def __init__(self, model_id: str = "mlx-community/gemma-3-27b-it-4bit", max_tokens: int = 256):
+    MAX_CONTEXT_TOKENS = 2000  # Conservative limit for context portion
+
+    def __init__(self, model_id: str = "mlx-community/gemma-3-27b-it-4bit", max_tokens: int = 256, genre: Optional[str] = None):
         self.model, self.tokenizer = mlx_lm.load(model_id)
         self.max_tokens = max_tokens
+        if genre:
+            self.system_prompt = f"{self.BASE_PROMPT} The content is from a {genre}."
+        else:
+            self.system_prompt = self.BASE_PROMPT
+
+    def _estimate_tokens(self, text: str) -> int:
+        """Rough token estimate: ~4 chars per token for EN/PL."""
+        return len(text) // 4
+
+    def _trim_context(
+        self, prev_english: List[str], prev_polish: List[str], max_tokens: int
+    ) -> Tuple[List[str], List[str]]:
+        """Remove oldest entries until context fits within budget."""
+        prev_en = list(prev_english)
+        prev_pl = list(prev_polish)
+        while prev_en and self._estimate_tokens("\n".join(prev_en + prev_pl)) > max_tokens:
+            prev_en = prev_en[1:]
+            prev_pl = prev_pl[1:]
+        return prev_en, prev_pl
 
     def _translate_single(self, text: str) -> str:
         if not text.strip():
             return text
         messages = [
-            {"role": "user", "content": f"{self.SYSTEM_PROMPT}\n\nEnglish: {text}"}
+            {"role": "user", "content": f"{self.system_prompt}\n\nEnglish: {text}"}
         ]
         prompt = self.tokenizer.apply_chat_template(
             messages, add_generation_prompt=True, tokenize=False
@@ -129,6 +161,55 @@ class GemmaMLXTranslator(EN2PLTranslator):
 
     def translate_lines(self, lines: List[str]) -> List[str]:
         return [self._translate_single(line) for line in lines]
+
+    def translate_with_context(
+        self,
+        current: str,
+        prev_english: List[str],
+        prev_polish: List[str],
+        mode: str,
+    ) -> str:
+        """Translate with dialogue context for better coherence."""
+        if not current.strip():
+            return current
+
+        # Protect tags and normalize
+        protected_current = _normalize_spaces(_protect_tags(current))
+
+        # Trim context if exceeding token budget
+        prev_en, prev_pl = self._trim_context(
+            prev_english, prev_polish, self.MAX_CONTEXT_TOKENS
+        )
+
+        # Build context block
+        context_lines = []
+        for en, pl in zip(prev_en, prev_pl):
+            context_lines.append(f"EN: {en}\nPL: {pl}")
+        context_block = "\n\n".join(context_lines)
+
+        # Build prompt with context
+        if context_block:
+            user_content = (
+                f"{self.system_prompt}\n\n"
+                f"Previous dialogue for context:\n{context_block}\n\n"
+                f"Now translate:\nEnglish: {protected_current}"
+            )
+        else:
+            user_content = f"{self.system_prompt}\n\nEnglish: {protected_current}"
+
+        messages = [{"role": "user", "content": user_content}]
+        prompt = self.tokenizer.apply_chat_template(
+            messages, add_generation_prompt=True, tokenize=False
+        )
+
+        result = mlx_lm.generate(
+            self.model,
+            self.tokenizer,
+            prompt=prompt,
+            max_tokens=self.max_tokens,
+        )
+        result = result.strip().split('\n')[0].strip().strip('"').strip()
+        return _restore_tags(result)
 
 # ---------------------------
 # Text translation helpers
@@ -147,7 +228,8 @@ def reassemble_text(units: List[str], index_map: List[int], mode: str) -> str:
     else:
         return units[0]
 
-def translate_subtitle_text(text: str, translator: EN2PLTranslator, mode: str) -> str:
+def _translate_subtitle_text_impl(text: str, translator: EN2PLTranslator, mode: str) -> str:
+    """Core translation logic (no context)."""
     protected = _protect_tags(text)
     protected = _normalize_spaces(protected)
     units, index_map = split_text_for_mode(protected, mode=mode)
@@ -155,6 +237,11 @@ def translate_subtitle_text(text: str, translator: EN2PLTranslator, mode: str) -
     out = reassemble_text(translated_units, index_map, mode=mode)
     out = _restore_tags(out)
     return out.strip()
+
+
+def translate_subtitle_text(text: str, translator: EN2PLTranslator, mode: str) -> str:
+    """Convenience wrapper for context-less translation."""
+    return _translate_subtitle_text_impl(text, translator, mode)
 
 # ---------------------------
 # Audio/STT/Alignment
@@ -261,8 +348,12 @@ def write_srt_file(subs: List[srt.Subtitle], out_path: str):
 @click.option("--beam-size", default=4, show_default=True, help="Beam size for translation.")
 @click.option("--mode", type=click.Choice(["lines", "block"]), default="lines", show_default=True,
               help="Translate per visual line or whole block.")
+@click.option("--context-window", default=3, show_default=True, type=int,
+              help="Previous subtitles as context for gemma-mlx (0=disable).")
+@click.option("--genre", default=None, type=str,
+              help="Content genre hint for translation (e.g. 'science entertainment TV series').")
 @click.option("--overwrite/--no-overwrite", default=True, show_default=True, help="Overwrite existing outputs.")
-def main(input_dir, output_dir, audio_index, whisper_model, stt_device, align, backend, nllb_model, gemma_model, beam_size, mode, overwrite):
+def main(input_dir, output_dir, audio_index, whisper_model, stt_device, align, backend, nllb_model, gemma_model, beam_size, mode, context_window, genre, overwrite):
     """
     For every .mp4 in INPUT_DIR:
       1) extract WAV (mono, 16kHz)
@@ -279,7 +370,7 @@ def main(input_dir, output_dir, audio_index, whisper_model, stt_device, align, b
     if backend == "nllb":
         translator = NLLBTranslator(model_id=nllb_model, device="auto", beam_size=beam_size)
     elif backend == "gemma-mlx":
-        translator = GemmaMLXTranslator(model_id=gemma_model)
+        translator = GemmaMLXTranslator(model_id=gemma_model, genre=genre)
     else:
         raise click.ClickException(f"Unknown backend: {backend}")
 
@@ -340,11 +431,30 @@ def main(input_dir, output_dir, audio_index, whisper_model, stt_device, align, b
         # 5) Translate to PL (timestamps unchanged)
         try:
             out_items = []
+            translated_cache: List[str] = []  # Store translations for context
+
             with click.progressbar(en_items, label="   Translating", show_pos=True) as bar:
-                for i, itm in enumerate(bar, 1):
+                for i, itm in enumerate(bar):
                     txt = itm.content or ""
-                    pl_txt = translate_subtitle_text(txt, translator, mode=mode) if txt.strip() else txt
-                    out_items.append(srt.Subtitle(index=i, start=itm.start, end=itm.end, content=pl_txt))
+                    if not txt.strip():
+                        pl_txt = txt
+                    elif context_window > 0:
+                        # Build context from previous N subtitles
+                        ctx_start = max(0, i - context_window)
+                        prev_en = [en_items[j].content or "" for j in range(ctx_start, i)]
+                        prev_pl = translated_cache[ctx_start:i]
+                        pl_txt = translator.translate_with_context(
+                            current=txt,
+                            prev_english=prev_en,
+                            prev_polish=prev_pl,
+                            mode=mode,
+                        )
+                    else:
+                        pl_txt = translate_subtitle_text(txt, translator, mode=mode)
+
+                    out_items.append(srt.Subtitle(index=i + 1, start=itm.start, end=itm.end, content=pl_txt))
+                    translated_cache.append(pl_txt)
+
             if overwrite or not os.path.exists(pl_srt_path):
                 write_srt_file(out_items, pl_srt_path)
                 click.echo(f"   🇵🇱 PL SRT -> {pl_srt_path}")
