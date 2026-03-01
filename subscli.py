@@ -10,9 +10,9 @@ from typing import List, Tuple, Optional
 
 import click
 import mlx_lm
+import mlx_whisper
 import srt
 import torch
-import whisper
 import whisperx
 from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
 
@@ -65,14 +65,23 @@ class EN2PLTranslator:
         return _translate_subtitle_text_impl(current, self, mode)
 
 class NLLBTranslator(EN2PLTranslator):
+    # Phrases that signal NLLB EU-legal hallucination
+    _HALLUCINATION_MARKERS = [
+        "rozporządzenie", "komisja europejska", "wprowadzono w życie",
+        "wprowadzono do obrotu", "dnia 1 stycznia", "dnia 1 lipca",
+        "przepis", "ustawodaw", "decyzj", "(WE)", "(UE)",
+    ]
+
     def __init__(self, model_id: str = "facebook/nllb-200-distilled-600M",
-                 device: str = "auto", beam_size: int = 4, max_new_tokens: int = 256):
+                 device: str = "auto", beam_size: int = 4, max_new_tokens: int = 256,
+                 repetition_penalty: float = 1.5):
         if device == "auto":
             device = "mps" if torch.backends.mps.is_available() else "cpu"
         self.device_str = device
         self.device = torch.device(device)
         self.beam_size = beam_size
         self.max_new_tokens = max_new_tokens
+        self.repetition_penalty = repetition_penalty
 
         try:
             self.tok = NllbTokenizer.from_pretrained(model_id, use_fast=False, src_lang="eng_Latn")
@@ -82,29 +91,64 @@ class NLLBTranslator(EN2PLTranslator):
                 self.tok.src_lang = "eng_Latn"
 
         self.model = AutoModelForSeq2SeqLM.from_pretrained(model_id).to(self.device)
-
         self.pol_bos = self.tok.convert_tokens_to_ids("pol_Latn")
-        self.model.config.forced_bos_token_id = self.pol_bos
 
-    def translate_lines(self, lines: List[str]) -> List[str]:
-        safe_lines = [l if l.strip() else " " for l in lines]
+    def _is_hallucination(self, source: str, translation: str) -> bool:
+        """Detect NLLB's EU-legal hallucination mode."""
+        if not translation.strip():
+            return False
+        # Output absurdly longer than input is suspicious
+        if len(translation) > len(source) * 3 + 50:
+            return True
+        lower = translation.lower()
+        hits = sum(1 for m in self._HALLUCINATION_MARKERS if m in lower)
+        return hits >= 2
+
+    def _translate_single_safe(self, line: str) -> str:
+        """Translate a single line with length-proportional cap and hallucination check."""
+        if not line.strip():
+            return ""
         enc = self.tok(
-            safe_lines,
+            [line],
             return_tensors="pt",
             padding=True,
             truncation=True,
             max_length=512,
         ).to(self.device)
 
+        input_len = enc["input_ids"].shape[1]
+        # Polish is ~1.2-1.5x longer than English; cap at 2x + small margin
+        capped_max = min(self.max_new_tokens, int(input_len * 2) + 20)
+
         gen = self.model.generate(
             **enc,
             num_beams=self.beam_size,
-            max_new_tokens=self.max_new_tokens,
+            max_new_tokens=capped_max,
             no_repeat_ngram_size=3,
+            repetition_penalty=self.repetition_penalty,
             forced_bos_token_id=self.pol_bos,
         )
-        out = self.tok.batch_decode(gen, skip_special_tokens=True)
-        return [("" if src.strip() == "" else tgt) for src, tgt in zip(lines, out)]
+        result = self.tok.batch_decode(gen, skip_special_tokens=True)[0]
+
+        if self._is_hallucination(line, result):
+            # Retry with greedy decoding and tighter cap
+            gen = self.model.generate(
+                **enc,
+                num_beams=1,
+                max_new_tokens=min(capped_max, input_len + 10),
+                no_repeat_ngram_size=2,
+                repetition_penalty=2.0,
+                forced_bos_token_id=self.pol_bos,
+            )
+            result = self.tok.batch_decode(gen, skip_special_tokens=True)[0]
+
+            if self._is_hallucination(line, result):
+                click.echo(f"   [NLLB hallucination] Keeping original: {line[:80]}", err=True)
+                return line
+        return result
+
+    def translate_lines(self, lines: List[str]) -> List[str]:
+        return [self._translate_single_safe(line) for line in lines]
 
 class GemmaMLXTranslator(EN2PLTranslator):
     """Gemma 3 via MLX for high-quality idiomatic EN→PL translation."""
@@ -269,32 +313,21 @@ def _safe_device(device: str) -> str:
     return device
 
 def whisper_transcribe(wav_path: str, language_hint: str = "en",
-                       whisper_model: str = "large-v3", device: str = "auto"):
+                       whisper_model: str = "mlx-community/whisper-large-v3-turbo"):
     """
-    Try MPS first; if we hit a SparseMPS (or any) failure, retry on CPU automatically.
+    Transcribe using MLX Whisper (native Apple Silicon, no PyTorch MPS issues).
     """
-    dev = _safe_device(device)
-
-    def _run(devstr: str):
-        model = whisper.load_model(whisper_model, device=devstr)
-        return model.transcribe(wav_path, language=language_hint, verbose=False)
-
-    try:
-        result = _run(dev)
-    except Exception as e:
-        # Known PyTorch MPS sparse op issue -> fallback to CPU seamlessly
-        msg = str(e)
-        if "SparseMPS" in msg or "aten::_sparse_coo_tensor_with_dims_and_tensors" in msg or dev == "mps":
-            click.echo(f"   🔁 MPS failed ({e.__class__.__name__}: {e}). Falling back to CPU for STT…", err=True)
-            result = _run("cpu")
-        else:
-            raise
+    result = mlx_whisper.transcribe(
+        wav_path,
+        path_or_hf_repo=whisper_model,
+        language=language_hint,
+        verbose=False,
+    )
 
     segs = result.get("segments") or []
     if not segs:
         raise RuntimeError(
-            f"Whisper returned 0 segments for {os.path.basename(wav_path)} "
-            f"(device attempted: {dev})."
+            f"Whisper returned 0 segments for {os.path.basename(wav_path)}."
         )
     return result
 
@@ -336,8 +369,9 @@ def write_srt_file(subs: List[srt.Subtitle], out_path: str):
 @click.argument("input_dir", type=click.Path(exists=True, file_okay=False))
 @click.argument("output_dir", type=click.Path())
 @click.option("--audio-index", default=0, show_default=True, help="Which audio track to extract (0-based).")
-@click.option("--whisper-model", default="large-v3", show_default=True, help="Whisper model id.")
-@click.option("--stt-device", default="auto", show_default=True, help="STT device: auto|mps|cpu.")
+@click.option("--whisper-model", default="mlx-community/whisper-large-v3-turbo", show_default=True,
+              help="MLX Whisper model (e.g. mlx-community/whisper-large-v3-turbo, mlx-community/whisper-large-v3).")
+@click.option("--align-device", default="auto", show_default=True, help="WhisperX alignment device: auto|mps|cpu.")
 @click.option("--align/--no-align", default=True, show_default=True, help="Use WhisperX forced alignment.")
 @click.option("--backend", type=click.Choice(["nllb", "gemma-mlx"]), default="nllb",
               help="Translation backend for EN→PL.")
@@ -346,6 +380,8 @@ def write_srt_file(subs: List[srt.Subtitle], out_path: str):
 @click.option("--gemma-model", default="mlx-community/gemma-3-27b-it-4bit", show_default=True,
               help="MLX model id when backend=gemma-mlx.")
 @click.option("--beam-size", default=4, show_default=True, help="Beam size for translation.")
+@click.option("--repetition-penalty", default=1.5, show_default=True, type=float,
+              help="Repetition penalty for NLLB (higher = less repetition, 1.0 = off).")
 @click.option("--mode", type=click.Choice(["lines", "block"]), default="lines", show_default=True,
               help="Translate per visual line or whole block.")
 @click.option("--context-window", default=3, show_default=True, type=int,
@@ -353,11 +389,11 @@ def write_srt_file(subs: List[srt.Subtitle], out_path: str):
 @click.option("--genre", default=None, type=str,
               help="Content genre hint for translation (e.g. 'science entertainment TV series').")
 @click.option("--overwrite/--no-overwrite", default=True, show_default=True, help="Overwrite existing outputs.")
-def main(input_dir, output_dir, audio_index, whisper_model, stt_device, align, backend, nllb_model, gemma_model, beam_size, mode, context_window, genre, overwrite):
+def main(input_dir, output_dir, audio_index, whisper_model, align_device, align, backend, nllb_model, gemma_model, beam_size, repetition_penalty, mode, context_window, genre, overwrite):
     """
     For every .mp4 in INPUT_DIR:
       1) extract WAV (mono, 16kHz)
-      2) Whisper STT -> English SRT (tries MPS, falls back to CPU)
+      2) MLX Whisper STT -> English SRT (native Apple Silicon)
       3) (optional) WhisperX alignment for tighter timings
       4) Translate to Polish (timestamps unchanged)
       5) Write *.en.srt and *.pl.srt to OUTPUT_DIR
@@ -368,7 +404,8 @@ def main(input_dir, output_dir, audio_index, whisper_model, stt_device, align, b
 
     # Init translator once
     if backend == "nllb":
-        translator = NLLBTranslator(model_id=nllb_model, device="auto", beam_size=beam_size)
+        translator = NLLBTranslator(model_id=nllb_model, device="auto", beam_size=beam_size,
+                                     repetition_penalty=repetition_penalty)
     elif backend == "gemma-mlx":
         translator = GemmaMLXTranslator(model_id=gemma_model, genre=genre)
     else:
@@ -400,17 +437,17 @@ def main(input_dir, output_dir, audio_index, whisper_model, stt_device, align, b
 
         # 2) STT
         try:
-            stt = whisper_transcribe(wav, language_hint="en", whisper_model=whisper_model, device=stt_device)
+            stt = whisper_transcribe(wav, language_hint="en", whisper_model=whisper_model)
             segments = stt.get("segments", [])
             lang = stt.get("language", "en")
-            click.echo(f"   🗣️  Transcribed {len(segments)} segments (lang={lang})")
+            click.echo(f"   Transcribed {len(segments)} segments (lang={lang})")
         except Exception as e:
-            click.echo(f"   ❌ Whisper STT failed: {e}", err=True)
+            click.echo(f"   STT failed: {e}", err=True)
             continue
 
         # 3) Align (optional)
         if align and segments:
-            aligned = whisperx_align(segments, wav_path=wav, language_code=lang, device=stt_device)
+            aligned = whisperx_align(segments, wav_path=wav, language_code=lang, device=align_device)
             if aligned and len(aligned) >= 1:
                 segments = aligned
                 click.echo(f"   ⏱️  Aligned segments: {len(segments)}")
